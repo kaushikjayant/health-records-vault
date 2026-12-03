@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Sign in</title>
+<link rel="stylesheet" href="style.css"></head>
+<body class="gate">
+<div id="login"><form id="login-form" autocomplete="on">
+ <div class="lg-ic" aria-hidden="true">&#10084;</div>
+ <h1>Medical records</h1><p class="small">Private family record. Sign in to view.</p>
+ <label>Username<input id="u" name="username" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" required autofocus></label>
+ <label>Password<input id="p" name="password" type="password" autocomplete="current-password" required></label>
+ <button id="login-btn" type="submit" class="primary">Sign in</button>
+ <p id="login-err" class="err" role="alert"></p>
+ <p class="small fine">The data on this site is encrypted. It is unlocked in your browser by your username and password; nothing is sent anywhere.</p>
+</form></div>
+<div id="app" hidden></div>
+<button id="logout" class="logout no-print" hidden>Sign out</button>
+<script src="vendor/pdf.min.js"></script><script src="app.js"></script>
+</body></html>
