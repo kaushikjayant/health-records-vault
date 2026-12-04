@@ -42,6 +42,174 @@ window.VAULT = (() => {
   };
 })();
 
+/* ===== scan clean-up in the browser, part 1: image helpers and statistics. Pure canvas - no libraries. ===== */
+const Scan = {};
+Scan.MAX_IN = 2600; Scan.MAX_OUT = 2000;
+
+Scan.canvas = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c; };
+Scan.load = async function (file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const sc = Math.min(1, Scan.MAX_IN / Math.max(bmp.width, bmp.height)), c = Scan.canvas(bmp.width * sc, bmp.height * sc);
+  const g = c.getContext('2d', { willReadFrequently: true }); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
+  return c;
+};
+Scan.small = function (canvas, maxSide) {   // grayscale analysis copy
+  const sc = Math.min(1, maxSide / Math.max(canvas.width, canvas.height)), w = Math.round(canvas.width * sc), h = Math.round(canvas.height * sc);
+  const c = Scan.canvas(w, h), x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(canvas, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h).data, g = new Uint8Array(w * h);
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) g[j] = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000;
+  return { g, w, h, sc };
+};
+Scan.box = function (src, w, h, r) {        // separable box blur
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h), k = 2 * r + 1, cl = (v, n) => v < 0 ? 0 : v > n - 1 ? n - 1 : v;
+  for (let y = 0; y < h; y++) { let s = 0; for (let x = -r; x <= r; x++) s += src[y * w + cl(x, w)]; for (let x = 0; x < w; x++) { tmp[y * w + x] = s / k; s += src[y * w + cl(x + r + 1, w)] - src[y * w + cl(x - r, w)]; } }
+  for (let x = 0; x < w; x++) { let s = 0; for (let y = -r; y <= r; y++) s += tmp[cl(y, h) * w + x]; for (let y = 0; y < h; y++) { out[y * w + x] = s / k; s += tmp[cl(y + r + 1, h) * w + x] - tmp[cl(y - r, h) * w + x]; } }
+  return out;
+};
+Scan.otsu = function (g) {
+  const hist = new Array(256).fill(0); for (let i = 0; i < g.length; i++) hist[g[i] | 0]++;
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sB = 0, wB = 0, best = -1, th = 128; const tot = g.length;
+  for (let t = 0; t < 256; t++) { wB += hist[t]; if (!wB) continue; const wF = tot - wB; if (!wF) break; sB += t * hist[t]; const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) ** 2; if (v > best) { best = v; th = t; } }
+  return th;
+};
+Scan.percentile = function (arr, p) {
+  const h = new Array(256).fill(0); for (let i = 0; i < arr.length; i += 4) h[Math.min(255, Math.max(0, arr[i] | 0))]++;
+  const tot = h.reduce((a, b) => a + b, 0); let a = 0; for (let i = 0; i < 256; i++) { a += h[i]; if (a >= tot * p) return i; } return 255;
+};
+
+/* ===== scan clean-up part 2: find the paper edges and fit four lines (robust to shadow stripes) ===== */
+Scan.fitLine = function (pts) {          // v = a*u + b with iterative outlier trimming
+  if (pts.length < 8) return null;
+  const fit = use => { const n = use.length; let su = 0, sv = 0, suu = 0, suv = 0; use.forEach(([u, v]) => { su += u; sv += v; suu += u * u; suv += u * v; }); const den = n * suu - su * su; if (Math.abs(den) < 1e-9) return null; const a = (n * suv - su * sv) / den; return [a, (sv - a * su) / n]; };
+  let use = pts, m = fit(use); if (!m) return null;
+  for (let it = 0; it < 5; it++) {
+    const res = pts.map(([u, v]) => Math.abs(v - (m[0] * u + m[1]))), s = res.slice().sort((x, y) => x - y), lim = Math.max(2.5, 3 * s[s.length >> 1]);
+    const next = pts.filter((p, i) => res[i] <= lim); if (next.length < 8 || next.length === use.length) break; use = next; m = fit(use) || m;
+  }
+  return m;
+};
+Scan.edgeSamples = function (b, w, h, rows, fromEnd, run) {   // rows=true -> scan each row for the left/right edge
+  const out = [], nAlong = rows ? h : w, nAcross = rows ? w : h;
+  for (let i = Math.floor(nAlong * 0.12); i < Math.floor(nAlong * 0.88); i += 3) {
+    let pos = -1, c = 0;
+    for (let k = 0; k < nAcross; k++) { const j = fromEnd ? nAcross - 1 - k : k, v = rows ? b[i * w + j] : b[j * w + i]; c = v ? c + 1 : 0; if (c >= run) { pos = fromEnd ? j + run - 1 : j - run + 1; break; } }
+    if (pos > 3 && pos < nAcross - 4) out.push([i, pos]);
+  }
+  return out;
+};
+Scan.cross = (p1, p2, p3, p4) => { const d = (p1[0] - p2[0]) * (p3[1] - p4[1]) - (p1[1] - p2[1]) * (p3[0] - p4[0]); if (Math.abs(d) < 1e-9) return null; const a = p1[0] * p2[1] - p1[1] * p2[0], c = p3[0] * p4[1] - p3[1] * p4[0]; return [(a * (p3[0] - p4[0]) - (p1[0] - p2[0]) * c) / d, (a * (p3[1] - p4[1]) - (p1[1] - p2[1]) * c) / d]; };
+
+/** Page corners [tl,tr,br,bl] in source pixels, or null when no reliable page edge exists (the page fills the frame). */
+Scan.findPage = function (canvas) {
+  const { g, w, h, sc } = Scan.small(canvas, 700), bl = Scan.box(g, w, h, 2), b = new Uint8Array(w * h), th = Math.max(60, Math.min(Scan.otsu(g), 115));
+  for (let i = 0; i < b.length; i++) b[i] = bl[i] > th ? 1 : 0;
+  const run = 25, S = Scan.edgeSamples, F = Scan.fitLine;
+  const L = F(S(b, w, h, true, false, run)), R = F(S(b, w, h, true, true, run)), T = F(S(b, w, h, false, false, run)), Bt = F(S(b, w, h, false, true, run));
+  if (!L && !R && !T && !Bt) return null;
+  const left = L ? [[L[1], 0], [L[0] * (h - 1) + L[1], h - 1]] : [[0, 0], [0, h - 1]], right = R ? [[R[1], 0], [R[0] * (h - 1) + R[1], h - 1]] : [[w - 1, 0], [w - 1, h - 1]];
+  const top = T ? [[0, T[1]], [w - 1, T[0] * (w - 1) + T[1]]] : [[0, 0], [w - 1, 0]], bot = Bt ? [[0, Bt[1]], [w - 1, Bt[0] * (w - 1) + Bt[1]]] : [[0, h - 1], [w - 1, h - 1]];
+  const q = [Scan.cross(top[0], top[1], left[0], left[1]), Scan.cross(top[0], top[1], right[0], right[1]), Scan.cross(bot[0], bot[1], right[0], right[1]), Scan.cross(bot[0], bot[1], left[0], left[1])];
+  if (q.some(p => !p || !isFinite(p[0]) || !isFinite(p[1]))) return null;
+  q.forEach(p => { p[0] = Math.min(w - 1, Math.max(0, p[0])); p[1] = Math.min(h - 1, Math.max(0, p[1])); });
+  const len = (a, c) => Math.hypot(a[0] - c[0], a[1] - c[1]), wT = len(q[0], q[1]), wB = len(q[3], q[2]), hL = len(q[0], q[3]), hR = len(q[1], q[2]);
+  let ar = 0; for (let i = 0; i < 4; i++) { const p = q[i], n = q[(i + 1) % 4]; ar += p[0] * n[1] - n[0] * p[1]; } ar = Math.abs(ar) / 2;
+  if (ar < 0.35 * w * h || Math.min(wT, wB) / Math.max(wT, wB) < 0.6 || Math.min(hL, hR) / Math.max(hL, hR) < 0.6 || ar > 0.985 * w * h) return null;
+  const cx = q.reduce((s, p) => s + p[0], 0) / 4, cy = q.reduce((s, p) => s + p[1], 0) / 4, k = 0.012;   // pull in a hair so no table edge survives
+  return q.map(p => [(cx + (p[0] - cx) * (1 - 2 * k)) / sc, (cy + (p[1] - cy) * (1 - 2 * k)) / sc]);
+};
+
+/* ===== scan clean-up part 3: perspective warp, shadow removal, brighten, deskew, trim, pipeline ===== */
+Scan.warp = function (src, q) {          // bilinear inverse mapping of the quad onto an upright rectangle
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  let W = Math.round(Math.max(d(q[0], q[1]), d(q[3], q[2]))), H = Math.round(Math.max(d(q[0], q[3]), d(q[1], q[2])));
+  const k = Math.min(1, Scan.MAX_OUT / Math.max(W, H)); W = Math.max(1, Math.round(W * k)); H = Math.max(1, Math.round(H * k));
+  const sx = src.getContext('2d', { willReadFrequently: true }), sd = sx.getImageData(0, 0, src.width, src.height).data, sw = src.width, sh = src.height;
+  const out = Scan.canvas(W, H), ox = out.getContext('2d'), od = ox.createImageData(W, H), o = od.data;
+  for (let y = 0; y < H; y++) { const v = y / (H - 1 || 1);
+    for (let x = 0; x < W; x++) { const u = x / (W - 1 || 1);
+      const px = (1 - v) * ((1 - u) * q[0][0] + u * q[1][0]) + v * ((1 - u) * q[3][0] + u * q[2][0]), py = (1 - v) * ((1 - u) * q[0][1] + u * q[1][1]) + v * ((1 - u) * q[3][1] + u * q[2][1]);
+      const x0 = Math.max(0, Math.min(sw - 2, Math.floor(px))), y0 = Math.max(0, Math.min(sh - 2, Math.floor(py))), fx = Math.min(1, Math.max(0, px - x0)), fy = Math.min(1, Math.max(0, py - y0)), i = (y * W + x) * 4;
+      for (let c = 0; c < 3; c++) { const a = sd[(y0 * sw + x0) * 4 + c], b = sd[(y0 * sw + x0 + 1) * 4 + c], e = sd[((y0 + 1) * sw + x0) * 4 + c], f = sd[((y0 + 1) * sw + x0 + 1) * 4 + c]; o[i + c] = (a * (1 - fx) + b * fx) * (1 - fy) + (e * (1 - fx) + f * fx) * fy; }
+      o[i + 3] = 255; } }
+  ox.putImageData(od, 0, 0); return out;
+};
+Scan.limit = function (c) { const k = Math.min(1, Scan.MAX_OUT / Math.max(c.width, c.height)); if (k >= 1) return c; const o = Scan.canvas(c.width * k, c.height * k); o.getContext('2d').drawImage(c, 0, 0, o.width, o.height); return o; };
+
+/** Divide each channel by a local-paper estimate: removes window-blind shadows and uneven light; then stretch to a white page. */
+Scan.deshadow = function (c) {
+  const x = c.getContext('2d', { willReadFrequently: true }), id = x.getImageData(0, 0, c.width, c.height), d = id.data, w = c.width, h = c.height;
+  const sc = Math.min(1, 380 / Math.max(w, h)), sw = Math.max(8, Math.round(w * sc)), sh = Math.max(8, Math.round(h * sc)), t = Scan.canvas(sw, sh), tx = t.getContext('2d', { willReadFrequently: true });
+  tx.drawImage(c, 0, 0, sw, sh); const sd = tx.getImageData(0, 0, sw, sh).data, bg = [];
+  for (let ch = 0; ch < 3; ch++) {
+    const plane = new Float32Array(sw * sh); for (let i = 0; i < plane.length; i++) plane[i] = sd[i * 4 + ch];
+    const r = Math.max(2, Math.round(Math.min(sw, sh) / 28)), mx = new Float32Array(plane.length);          // grey close (dilate then erode) to ignore dark ink
+    const dil = (src, rr) => { const o = new Float32Array(src.length), tmp = new Float32Array(src.length); for (let y = 0; y < sh; y++) for (let X = 0; X < sw; X++) { let m = 0; for (let k = -rr; k <= rr; k++) { const v = src[y * sw + Math.min(sw - 1, Math.max(0, X + k))]; if (v > m) m = v; } tmp[y * sw + X] = m; } for (let y = 0; y < sh; y++) for (let X = 0; X < sw; X++) { let m = 0; for (let k = -rr; k <= rr; k++) { const v = tmp[Math.min(sh - 1, Math.max(0, y + k)) * sw + X]; if (v > m) m = v; } o[y * sw + X] = m; } return o; };
+    const ero = (src, rr) => { const n = new Float32Array(src.length); for (let i = 0; i < n.length; i++) n[i] = 255 - src[i]; const e = dil(n, rr); for (let i = 0; i < e.length; i++) e[i] = 255 - e[i]; return e; };
+    const closed = ero(dil(plane, r), r); mx.set(Scan.box(closed, sw, sh, Math.max(1, Math.round(r / 2)))); bg.push(mx);
+  }
+  const bc = bg.map(p => { const cv = Scan.canvas(sw, sh), cx = cv.getContext('2d'), im = cx.createImageData(sw, sh); return { cv, cx, im, p }; });
+  const up = Scan.canvas(w, h), ux = up.getContext('2d', { willReadFrequently: true }), tmpc = Scan.canvas(sw, sh), tcx = tmpc.getContext('2d'), bi = tcx.createImageData(sw, sh);
+  for (let i = 0; i < sw * sh; i++) { bi.data[i * 4] = bg[0][i]; bi.data[i * 4 + 1] = bg[1][i]; bi.data[i * 4 + 2] = bg[2][i]; bi.data[i * 4 + 3] = 255; }
+  tcx.putImageData(bi, 0, 0); ux.imageSmoothingQuality = 'high'; ux.drawImage(tmpc, 0, 0, w, h); const b = ux.getImageData(0, 0, w, h).data;
+  for (let i = 0; i < d.length; i += 4) for (let ch = 0; ch < 3; ch++) d[i + ch] = Math.min(255, d[i + ch] * 250 / Math.max(40, b[i + ch]));
+  const lo = Scan.percentile(d, 0.012), hi = Scan.percentile(d, 0.55), span = Math.max(40, hi - lo);
+  for (let i = 0; i < d.length; i += 4) { const g = (d[i] + d[i + 1] + d[i + 2]) / 3; for (let ch = 0; ch < 3; ch++) { let v = Math.max(0, Math.min(1, (d[i + ch] - lo) / span)); v = Math.pow(v, 1.22); const grey = ((d[i] + d[i + 1] + d[i + 2]) / 3 - lo) / span; v = 0.62 * v + 0.38 * Math.pow(Math.max(0, Math.min(1, grey)), 1.22); d[i + ch] = v * 255; } void g; }
+  x.putImageData(id, 0, 0); return c;
+};
+Scan.sharpen = function (c) {
+  const x = c.getContext('2d', { willReadFrequently: true }), w = c.width, h = c.height, id = x.getImageData(0, 0, w, h), d = id.data, o = new Uint8ClampedArray(d);
+  for (let y = 1; y < h - 1; y++) for (let X = 1; X < w - 1; X++) { const i = (y * w + X) * 4; for (let ch = 0; ch < 3; ch++) o[i + ch] = Math.min(255, Math.max(0, 5 * d[i + ch] - d[i - 4 + ch] - d[i + 4 + ch] - d[i - w * 4 + ch] - d[i + w * 4 + ch])) * 0.5 + d[i + ch] * 0.5; }
+  id.data.set(o); x.putImageData(id, 0, 0); return c;
+};
+/** Rotate to make text lines horizontal (search +-8 degrees on a binarised thumbnail). */
+Scan.skew = function (c) {
+  const { g, w, h } = Scan.small(c, 520), th = 150, bin = new Uint8Array(w * h); for (let i = 0; i < g.length; i++) bin[i] = g[i] < th ? 1 : 0;
+  let best = -1, ang = 0; const cx = w / 2, cy = h / 2;
+  for (let a = -8; a <= 8.001; a += 0.25) { const s = Math.sin(a * Math.PI / 180), co = Math.cos(a * Math.PI / 180), rows = new Float32Array(h);
+    for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) if (bin[y * w + x]) { const yy = Math.round((x - cx) * s + (y - cy) * co + cy); if (yy >= 0 && yy < h) rows[yy]++; }
+    let m = 0; for (let i = 0; i < h; i++) m += rows[i]; m /= h; let v = 0; for (let i = 0; i < h; i++) v += (rows[i] - m) ** 2; if (v > best) { best = v; ang = a; } }
+  if (Math.abs(ang) < 0.4) return c;
+  const o = Scan.canvas(c.width, c.height), x = o.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, o.width, o.height); x.translate(o.width / 2, o.height / 2); x.rotate(-ang * Math.PI / 180); x.drawImage(c, -c.width / 2, -c.height / 2); return o;
+};
+/** Cut leftover dark / empty margin: shave dark strips, then crop to the content with a small white border. */
+Scan.trim = function (c) {
+  const { g, w, h, sc } = Scan.small(c, 700), dark = (v) => v < 140; let t = 0, b = h, l = 0, r = w;
+  const rowDark = (y, a, z) => { let n = 0; for (let x = a; x < z; x++) if (dark(g[y * w + x])) n++; return n / Math.max(1, z - a); }, colDark = (x, a, z) => { let n = 0; for (let y = a; y < z; y++) if (dark(g[y * w + x])) n++; return n / Math.max(1, z - a); };
+  const lim = 0.06; while (t < h * lim && rowDark(t, l, r) > 0.4) t++; while (h - b < h * lim && rowDark(b - 1, l, r) > 0.4) b--; while (l < w * lim && colDark(l, t, b) > 0.4) l++; while (w - r < w * lim && colDark(r - 1, t, b) > 0.4) r--;
+  let x0 = r, x1 = l, y0 = b, y1 = t; for (let y = t; y < b; y += 1) for (let x = l; x < r; x += 1) if (g[y * w + x] < 175) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const pad = Math.round(Math.max(w, h) * 0.02); if (x1 <= x0 || y1 <= y0) return c;
+  const X0 = Math.max(l, x0 - pad), X1 = Math.min(r, x1 + pad), Y0 = Math.max(t, y0 - pad), Y1 = Math.min(b, y1 + pad);
+  if ((X1 - X0) * (Y1 - Y0) < 0.5 * w * h) return c;          // never crop away real content
+  const o = Scan.canvas((X1 - X0) / sc, (Y1 - Y0) / sc); o.getContext('2d').drawImage(c, X0 / sc, Y0 / sc, o.width, o.height, 0, 0, o.width, o.height); return o;
+};
+
+/* ===== scan clean-up part 4: the pipeline used by the uploader ===== */
+Scan.blobOf = (c, q) => new Promise(r => c.toBlob(r, 'image/jpeg', q || 0.9));
+/** X-ray film / dark screen: very dark and no large bright, colourless (paper-like) area. A page on a dark desk has a big paper area. */
+Scan.looksLikeFilm = function (c) {
+  const t = Scan.canvas(200, 200), tx = t.getContext('2d', { willReadFrequently: true }); tx.drawImage(c, 0, 0, 200, 200);
+  const d = tx.getImageData(0, 0, 200, 200).data; let dark = 0, paper = 0;
+  for (let i = 0; i < d.length; i += 4) { const r = d[i], g = d[i + 1], b = d[i + 2], gr = (r * 299 + g * 587 + b * 114) / 1000, mx = Math.max(r, g, b), sat = mx ? (mx - Math.min(r, g, b)) / mx * 255 : 0; if (gr < 70) dark++; if (gr > 150 && sat < 60) paper++; }
+  const n = d.length / 4; return dark / n > 0.38 && paper / n < 0.25;
+};
+Scan.autoContrast = function (c) {
+  const x = c.getContext('2d', { willReadFrequently: true }), id = x.getImageData(0, 0, c.width, c.height), d = id.data, lo = Scan.percentile(d, 0.01), hi = Scan.percentile(d, 0.99), span = Math.max(40, hi - lo);
+  for (let i = 0; i < d.length; i += 4) for (let ch = 0; ch < 3; ch++) d[i + ch] = Math.max(0, Math.min(255, (d[i + ch] - lo) * 255 / span));
+  x.putImageData(id, 0, 0); return c;
+};
+/** kind: 'doc' (paper: straighten + de-shadow + brighten) or 'film'. Returns {blob, report}. */
+Scan.clean = async function (file, kind) {
+  const rep = { steps: [] }, src = await Scan.load(file); let c = src;
+  const isFilm = kind === 'film' || (kind == null && Scan.looksLikeFilm(src));
+  const q = isFilm ? null : Scan.findPage(src);
+  if (q) { c = Scan.warp(src, q); rep.steps.push('straightened and cropped to the page'); } else { c = Scan.limit(src); rep.steps.push(isFilm ? 'kept full frame (film)' : 'page fills the frame - not warped'); }
+  if (isFilm) { c = Scan.autoContrast(c); rep.steps.push('contrast balanced'); }
+  else { c = Scan.deshadow(c); rep.steps.push('shadows removed, brightened to a white page'); c = Scan.skew(c); c = Scan.trim(c); rep.steps.push('deskewed, extra margin trimmed'); c = Scan.sharpen(c); }
+  rep.w = c.width; rep.h = c.height; rep.film = isFilm;
+  return { blob: await Scan.blobOf(c), report: rep };
+};
+
 /* ===== utilities and data assembly ===== */
 const APP = { seed: null, recs: [], manifest: {} };
 const $ = (s, r = document) => r.querySelector(s);
@@ -269,14 +437,17 @@ Copy numbers exactly as printed. Use null rather than guessing.`;
     if (!txt) throw new Error(j.promptFeedback && j.promptFeedback.blockReason ? 'Blocked: ' + j.promptFeedback.blockReason : 'Empty response');
     return parseJSON(txt);
   }
-  /** Prepare every file once (images -> compressed JPEG, PDFs untouched) and keep them for storage. */
-  async function prepare(files) {
+  /** Prepare every file once. Images are CLEANED first (crop, straighten, de-shadow, brighten); the AI only ever sees the cleaned copy. */
+  async function prepare(files, log) {
     const out = [];
     for (const f of files) {
       const isPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
       if (!isPdf && !(f.type || '').startsWith('image/') && !/\.(jpe?g|png|webp|heic|bmp)$/i.test(f.name)) throw new Error('Unsupported file type: ' + f.name + ' (use PDF or an image)');
-      const blob = isPdf ? f : await prepImage(f);
-      out.push({ name: f.name, isPdf, blob, mime: isPdf ? 'application/pdf' : 'image/jpeg' });
+      if (isPdf) { out.push({ name: f.name, isPdf, blob: f, mime: 'application/pdf' }); continue; }
+      let blob, rep, original = f;
+      try { if (log) log('Cleaning ' + f.name + ' ...'); ({ blob, report: rep } = await Scan.clean(f)); if (log) log('  ' + f.name + ': ' + rep.steps.join('; ')); }
+      catch (e) { if (log) log('  ' + f.name + ': clean-up failed (' + e.message + ') - using the plain photo'); blob = await prepImage(f); rep = { steps: ['not cleaned'] }; }
+      out.push({ name: f.name, isPdf, blob, mime: 'image/jpeg', original, report: rep });
     }
     return out;
   }
@@ -333,7 +504,7 @@ async function recFigures(r) {
   const ids = r.pageIds && r.pageIds.length ? r.pageIds : [r.fileId]; let h = '';
   for (let i = 0; i < ids.length; i++) {
     const u = await blobURL(ids[i]); if (!u) continue;
-    h += `<figure><a href="${u}" target="_blank"><img src="${u}" alt="${esc(r.title)}"></a><figcaption>${esc(r.title)}${ids.length > 1 ? ' - page ' + (i + 1) + '/' + ids.length : ''} &middot; uploaded</figcaption></figure>`;
+    h += `<figure><a href="${u}" target="_blank"><img src="${u}" alt="${esc(r.title)}"></a><figcaption>${esc(r.title)}${ids.length > 1 ? ' - page ' + (i + 1) + '/' + ids.length : ''} &middot; cleaned scan &middot; uploaded</figcaption></figure>`;
   }
   return h;
 }
@@ -500,7 +671,7 @@ Up.pdfPages = async function (file) {        // render each PDF page to a JPEG s
   for (let i = 1; i <= Math.min(doc.numPages, 12); i++) {
     const pg = await doc.getPage(i), vp = pg.getViewport({ scale: 1.8 }), c = document.createElement('canvas');
     c.width = vp.width; c.height = vp.height; await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-    out.push(await new Promise(r => c.toBlob(r, 'image/jpeg', 0.88)));
+    out.push(await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9)));
   }
   return out;
 };
@@ -539,7 +710,7 @@ Up.collect = function (card, item) {
 /* ===== upload panel part 2: analyse ALL files together, review, save & update every section ===== */
 Up.assets = async function (it) {          // images shown/printed for a file: the photo itself, or each rendered PDF page
   if (it.isPdf) { it.pages = it.pages || await Up.pdfPages(it.blob); return it.pages; }
-  return [it.blob];
+  return [it.blob];            // the CLEANED image
 };
 
 Up.run = async function () {
@@ -550,7 +721,7 @@ Up.run = async function () {
   $('#up-go').disabled = true; $('#up-log').textContent = ''; $('#up-review').innerHTML = ''; Up.queue = [];
   try {
     Up.log('Preparing ' + files.length + ' file(s) ...');
-    const items = await AI.prepare(files);
+    const items = await AI.prepare(files, Up.log);
     const res = await AI.extractMany(items, key, $('#up-model').value, Up.log);
     if (!res.records.length) throw new Error('No records found in these documents');
     Up.items = items; Up.batch = 'f' + Date.now().toString(36);
@@ -587,7 +758,7 @@ Up.save = async function () {
       const it = Up.items[i], assets = await Up.assets(it);
       for (let p = 0; p < assets.length; p++) {
         const id = Up.batch + '-' + i + ':p' + (p + 1); r.pageIds.push(id);
-        if (!saved.has(id)) { await Store.putFile(id, assets[p], { mime: 'image/jpeg' }); saved.add(id); }
+        if (!saved.has(id)) { await Store.putFile(id, assets[p], { mime: 'image/jpeg' }); if (!it.isPdf && it.original && !it.originalSaved) { await Store.putFile(id + ':orig', it.original, { mime: it.original.type || 'image/jpeg' }); it.originalSaved = true; } saved.add(id); }
       }
     }
     r.fileId = r.pageIds[0]; await Store.putRec(r); n++;
