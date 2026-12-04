@@ -129,6 +129,8 @@ td.flag,.flag{color:var(--bad);font-weight:700}
 
 body:not(.gate) #login{display:none}
 
+input.bad{border-color:var(--bad);background:#fff3f3;outline:2px solid #f3b8bd}
+
 /* ===== Print / PDF export ===== */
 @page{size:A4;margin:11mm}
 @media print{

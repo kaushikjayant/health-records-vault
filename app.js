@@ -1,4 +1,4 @@
-window.PDF_WORKER_URL='vendor/pdf.worker.min.js';
+window.PDF_WORKER_URL='vendor/pdf.worker.min.js';window.SYNC_CFG={"repo": "kaushikjayant/health-records-vault", "branch": "main"};
 /* ===== client-side vault: PBKDF2-SHA256 -> AES-256-GCM (WebCrypto) ===== */
 window.VAULT = (() => {
   let key = null, raw = null;
@@ -47,7 +47,7 @@ const APP = { seed: null, recs: [], manifest: {} };
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const num = v => { if (v == null || v === '') return null; const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/,/g, '')); return Number.isFinite(n) ? n : null; };
+const num = v => { if (v == null || v === '') return null; if (typeof v === 'string' && /^\s*\d+(\.\d+)?\s*[-\u2013]\s*\d+(\.\d+)?\s*%?\s*$/.test(v)) { const m = v.match(/\d+(\.\d+)?/g).map(Number); return (m[0] + m[1]) / 2; } const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/,/g, '')); return Number.isFinite(n) ? n : null; };
 const fmt = v => Math.abs(v) >= 100 ? Number(v).toLocaleString('en-US', { maximumFractionDigits: 0 }) : String(+Number(v).toPrecision(6));
 const tick = v => Math.abs(v) >= 10 ? fmt(Number(v.toPrecision(2))) : fmt(Math.round(v * 10) / 10);
 const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -221,7 +221,8 @@ function stripSVG(ax) {
 const AI = (() => {
   const MODELS = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-flash-latest'];
   const PROMPT = `You are a careful medical-records data extractor for Indian clinic and hospital documents (printed or handwritten, English or Hindi): prescriptions, consultation notes, lab reports, X-ray / ultrasound / CT reports, discharge summaries, vaccination records.
-Return ONLY valid JSON, no markdown: {"records":[ ... ]}. Create ONE record per visit / report / date found in the document.
+You receive N files in order (file 0 .. file N-1). They may be PAGES OF THE SAME document (e.g. several photos of one report) or DIFFERENT documents, in any mix of PDFs and images.
+Return ONLY valid JSON, no markdown: {"records":[ ... ]}. Create ONE record per distinct visit / report / date. Combine all pages of the same report into ONE record - do not duplicate it.
 Each record has exactly these keys:
  "date": "YYYY-MM-DD" (use "YYYY-MM" if the day is missing, null if no date at all; Indian dates are DD/MM/YYYY),
  "kind": one of "consult","lab","imaging","admit","kit"  (prescription/visit=consult; blood/urine/pathology=lab; X-ray/USG/CT/Echo=imaging; hospital stay/discharge=admit; travel kit=kit),
@@ -234,6 +235,8 @@ Each record has exactly these keys:
  "medicines": [{"name":string,"composition":string|null,"dose":string|null,"frequency":string|null,"duration":string|null,"instructions":string|null}],
  "tests_ordered": [strings],  "followup": string|null,
  "ocr_text": full faithful transcription of the document text,
+ "source_files": [indices of the files this record was read from, e.g. [0,1,2]],
+ "patient_age": number|null, "patient_sex": "F"|"M"|null, "patient_dob": "YYYY-MM-DD"|null,
  "uncertain": [list anything illegible or doubtful - never guess a number].
 Copy numbers exactly as printed. Use null rather than guessing.`;
 
@@ -256,8 +259,8 @@ Copy numbers exactly as printed. Use null rather than guessing.`;
     if (a >= 0 && b > a) return JSON.parse(t.slice(a, b + 1));
     throw new Error('Model did not return JSON');
   }
-  async function call(model, key, mime, b64) {
-    const body = { contents: [{ role: 'user', parts: [{ inline_data: { mime_type: mime, data: b64 } }, { text: PROMPT }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0 } };
+  async function call(model, key, parts) {
+    const body = { contents: [{ role: 'user', parts: parts.concat([{ text: PROMPT }]) }], generationConfig: { responseMimeType: 'application/json', temperature: 0 } };
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { const e = new Error((j.error && j.error.message) || ('HTTP ' + r.status)); e.status = r.status; throw e; }
@@ -266,21 +269,42 @@ Copy numbers exactly as printed. Use null rather than guessing.`;
     if (!txt) throw new Error(j.promptFeedback && j.promptFeedback.blockReason ? 'Blocked: ' + j.promptFeedback.blockReason : 'Empty response');
     return parseJSON(txt);
   }
-  /** Try the chosen model first, then fall back on 404 / 429 / 5xx. */
-  async function extract(file, key, preferred, log) {
-    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
-    const blob = isPdf ? file : await prepImage(file);
-    if (blob.size > 18e6) throw new Error('File is larger than 18 MB - split the PDF or use a smaller scan.');
-    const b64 = await toBase64(blob), mime = isPdf ? 'application/pdf' : 'image/jpeg';
-    const order = [preferred].concat(MODELS.filter(m => m !== preferred));
-    let last;
-    for (const m of order) {
-      try { log('Reading with ' + m + ' ...'); const out = await call(m, key, mime, b64); return { model: m, data: out, blob, isPdf }; }
-      catch (e) { last = e; if (e.status === 401 || e.status === 403 || (e.status === 400 && /api key/i.test(e.message))) throw new Error('API key rejected: ' + e.message); log(m + ' failed (' + e.message.slice(0, 90) + ') - trying next model'); }
+  /** Prepare every file once (images -> compressed JPEG, PDFs untouched) and keep them for storage. */
+  async function prepare(files) {
+    const out = [];
+    for (const f of files) {
+      const isPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+      if (!isPdf && !(f.type || '').startsWith('image/') && !/\.(jpe?g|png|webp|heic|bmp)$/i.test(f.name)) throw new Error('Unsupported file type: ' + f.name + ' (use PDF or an image)');
+      const blob = isPdf ? f : await prepImage(f);
+      out.push({ name: f.name, isPdf, blob, mime: isPdf ? 'application/pdf' : 'image/jpeg' });
     }
-    throw last || new Error('No model responded');
+    return out;
   }
-  return { MODELS, extract };
+  /** Send as few requests as possible: all files together; split into batches only if the size limit would be exceeded. */
+  function batches(items, limit) {
+    const out = []; let cur = [], size = 0;
+    items.forEach((it, i) => { if (cur.length && size + it.blob.size > limit) { out.push(cur); cur = []; size = 0; } cur.push(i); size += it.blob.size; });
+    if (cur.length) out.push(cur);
+    return out;
+  }
+  /** Try the chosen model first, then fall back on 404 / 429 / 5xx. Returns {model, records:[{raw, files:[idx]}]}. */
+  async function extractMany(items, key, preferred, log) {
+    const records = []; let used = preferred;
+    for (const idxs of batches(items, 14e6)) {
+      if (idxs.length === 1 && items[idxs[0]].blob.size > 18e6) throw new Error(items[idxs[0]].name + ' is larger than 18 MB - split the PDF or use a smaller scan.');
+      const parts = []; for (const i of idxs) parts.push({ text: 'file ' + (idxs.indexOf(i)) + ': ' + items[i].name }, { inline_data: { mime_type: items[i].mime, data: await toBase64(items[i].blob) } });
+      const order = [preferred].concat(MODELS.filter(m => m !== preferred)); let last, got = null;
+      for (const m of order) {
+        try { log('Reading ' + idxs.length + ' file(s) with ' + m + ' ...'); got = { m, out: await call(m, key, parts) }; break; }
+        catch (e) { last = e; if (e.status === 401 || e.status === 403 || (e.status === 400 && /api key/i.test(e.message))) throw new Error('API key rejected: ' + e.message); log(m + ' failed (' + e.message.slice(0, 90) + ') - trying next model'); }
+      }
+      if (!got) throw last || new Error('No model responded');
+      used = got.m; const d = got.out, recs = (d && d.records ? d.records : (Array.isArray(d) ? d : [d])).filter(Boolean);
+      recs.forEach(r => { let src = Array.isArray(r.source_files) ? r.source_files.map(Number).filter(n => n >= 0 && n < idxs.length).map(n => idxs[n]) : []; if (!src.length) src = idxs.slice(); records.push({ raw: r, files: src }); });
+    }
+    return { model: used, records };
+  }
+  return { MODELS, prepare, extractMany };
 })();
 
 /* ===== turn the model's JSON into a clean, validated record ===== */
@@ -295,6 +319,7 @@ function normaliseRecord(r, meta) {
     vitals: r.vitals && typeof r.vitals === 'object' ? r.vitals : {}, lvef: num(r.lvef),
     labs: A(r.labs).map(l => ({ test: String(l.test || ''), value: num(l.value), unit: String(l.unit || ''), lo: num(l.lo), hi: num(l.hi) })).filter(l => l.test && l.value != null),
     medicines: A(r.medicines).map(m => ({ name: String(m.name || ''), composition: m.composition || '', dose: m.dose || '', frequency: m.frequency || '', duration: m.duration || '', instructions: m.instructions || '' })).filter(m => m.name),
+    patientAge: num(r.patient_age), patientSex: r.patient_sex || '', patientDob: r.patient_dob || '',
     tests: A(r.tests_ordered).map(String), followup: r.followup || '', ocr: String(r.ocr_text || ''), uncertain: A(r.uncertain).map(String),
   };
 }
@@ -389,7 +414,79 @@ function renderExtras() {
   if (APP.recs.length) $('#status h2').insertAdjacentHTML('afterend', `<p class="dyn small"><b>${APP.recs.length} uploaded record(s)</b> merged: ${APP.recs.slice().sort((a, b) => dparse(b.date || '1900') - dparse(a.date || '1900')).slice(0, 3).map(r => esc((r.date ? dshow(r.date) : 'undated') + ' ' + r.title)).join('; ')}</p>`);
 }
 
-async function renderAll() { await renderTimeline(); renderCharts(); renderExtras(); }
+async function renderAll() { await renderTimeline(); renderCharts(); renderExtras(); synthAll(); if (window.renderAI) renderAI(); }
+
+/* ===== synthesis: make an upload update EVERY applicable section, not just the timeline ===== */
+const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+const toks = s => new Set(norm(s).split(' ').filter(w => w.length > 2 && !['and', 'the', 'with', 'for', 'report', 'test', 'tests', 'study'].includes(w)));
+function overlap(a, b) { const A = toks(a), B = toks(b); if (!A.size || !B.size) return 0; let n = 0; A.forEach(x => { if (B.has(x)) n++; }); return n / Math.min(A.size, B.size); }
+const byDateDesc = (a, b) => dparse(b.date || '1900') - dparse(a.date || '1900');
+const sentence = r => { const f = (r.findings && r.findings.length ? r.findings : [r.summary]).filter(Boolean).slice(0, 3).join('; '); return f.length > 330 ? f.slice(0, 327) + '...' : f; };
+
+function synthStatus() {
+  const base = APP.seed.status || [];
+  const ups = APP.recs.filter(r => r.date).sort(byDateDesc).slice(0, 6);
+  const last = [APP.seed.asof ? 0 : 0];
+  const li = ups.map(r => `<li class="dyn"><b>${esc(dshow(r.date))} (uploaded):</b> <b>${esc(r.title)}</b>${r.doctor ? ' - ' + esc(r.doctor) : ''}. ${esc(sentence(r))}</li>`);
+  $('#status-list').innerHTML = li.join('') + base.map(s => `<li>${s}</li>`).join('');
+  const newest = APP.recs.filter(r => r.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date)).sort(byDateDesc)[0];
+  $('#asof').textContent = newest && dparse(newest.date) > dparse('2026-12-03') ? dshow(newest.date) : APP.seed.asof;
+}
+
+function synthProblems() {
+  const tb = $('#prob-table tbody'); if (!tb) return;
+  $$('#prob-table tr.dyn').forEach(e => e.remove());
+  const existing = APP.seed.problems.map(p => p.c);
+  const seen = [];
+  APP.recs.slice().sort(byDateDesc).forEach(r => {
+    const dx = String(r.diagnosis || '').split(/[;\n]| and (?=[A-Z])/).map(x => x.trim()).filter(x => x.length > 3);
+    dx.forEach(d => {
+      if (existing.some(c => overlap(c, d) >= 0.6) || seen.some(c => overlap(c, d) >= 0.6)) return;
+      seen.push(d);
+      tb.insertAdjacentHTML('afterbegin', `<tr class="dyn"><td>${esc(d)}</td><td>${esc(r.doctor || r.facility || '-')}</td><td><span class="pill new">New (uploaded)</span></td><td>${esc(dshow(r.date || ''))}: ${esc(r.title)}. ${esc(sentence(r))}</td></tr>`);
+    });
+  });
+}
+
+function synthTests() {
+  const tb = $('#tests-table tbody'); if (!tb) return;
+  $$('#tests-table tr.dyn').forEach(e => e.remove());
+  const rows = $$('#tests-table tbody tr:not(.dyn)');
+  APP.recs.filter(r => ['lab', 'imaging'].includes(r.kind)).sort(byDateDesc).forEach(r => {
+    const hit = rows.find(tr => overlap($('td', tr).textContent, r.title + ' ' + r.labs.map(l => l.test).join(' ')) >= 0.5);
+    const res = (r.labs.length ? r.labs.slice(0, 4).map(l => l.test + ' ' + fmt(l.value)).join(', ') : sentence(r)) || '';
+    if (hit) { const td = hit.querySelectorAll('td'); td[1].textContent = 'Done ' + dshow(r.date || ''); td[2].textContent = res + ' (uploaded)'; hit.classList.add('upd'); }
+    else tb.insertAdjacentHTML('afterbegin', `<tr class="dyn"><td>${esc(r.title)}</td><td>Done ${esc(dshow(r.date || ''))}</td><td>${esc(res)} (uploaded)</td></tr>`);
+  });
+}
+
+function synthTeam() {
+  const g = $('#team-grid'); if (!g) return;
+  $$('#team-grid .dyn').forEach(e => e.remove());
+  const names = APP.seed.team.map(t => t[0] + ' ' + t[2]);
+  const seen = new Set();
+  APP.recs.forEach(r => {
+    [r.doctor && [r.doctor, r.facility], !r.doctor && r.facility && [r.facility, '']].filter(Boolean).forEach(([n, f]) => {
+      const key = norm(n); if (seen.has(key) || names.some(x => overlap(x, n) >= 0.7)) return; seen.add(key);
+      g.insertAdjacentHTML('beforeend', `<div class="card dyn"><b>${esc(n)}</b><span>${esc(f || '')}</span><span><i>Seen in uploaded record: ${esc(r.title)} (${esc(dshow(r.date || ''))})</i></span></div>`);
+    });
+  });
+}
+
+function synthKpis() {
+  const ser = allSeries(); const want = { 'LVEF': 'LVEF', 'SpO2': null, 'Blood pressure': null };
+  const vs = allVitals(), z = vs[vs.length - 1];
+  $$('.kpi').forEach(k => {
+    const nm = $('.kl', k).textContent;
+    if (z && z.src && !APP.seed.vitals.some(v => v.d === z.d) && (nm === 'SpO2' || nm === 'Blood pressure')) {
+      if (nm === 'SpO2' && z.spo2 != null) { $('.kv', k).firstChild.nodeValue = z.spo2 + '%'; $('.kn', k).textContent = 'uploaded ' + dshow(z.d); k.classList.remove('bad', 'warn', 'good'); k.classList.add(z.spo2 >= 95 ? 'good' : 'bad'); }
+      if (nm === 'Blood pressure' && z.sys != null) { $('.kv', k).firstChild.nodeValue = z.sys + '/' + z.dia; $('.kn', k).textContent = 'pulse ' + (z.pulse ?? '-') + ' (uploaded ' + dshow(z.d) + ')'; }
+    }
+  });
+  return ser;
+}
+
+function synthAll() { synthStatus(); synthProblems(); synthTests(); synthTeam(); synthKpis(); }
 
 /* ===== upload panel part 1: PDF page rendering + review cards ===== */
 const Up = {};
@@ -411,7 +508,7 @@ Up.pdfPages = async function (file) {        // render each PDF page to a JPEG s
 Up.reviewCard = function (item, i) {
   const r = item.rec;
   const labRows = r.labs.map((l, j) => `<tr data-j="${j}"><td><input data-l="test" value="${esc(l.test)}"></td><td><input data-l="value" value="${esc(l.value)}" size="7"></td><td><input data-l="unit" value="${esc(l.unit)}" size="8"></td><td><input data-l="lo" value="${esc(l.lo ?? '')}" size="5"></td><td><input data-l="hi" value="${esc(l.hi ?? '')}" size="5"></td><td><button type="button" class="mini" data-rm="${j}">x</button></td></tr>`).join('');
-  return `<div class="rv-card" data-i="${i}"><div class="rv-h"><b>${esc(item.name)}</b><span class="small">read by ${esc(item.model)}</span></div>
+  return `<div class="rv-card" data-i="${i}"><div class="rv-h"><b>${esc(item.name)}</b><span class="small">from ${esc(item.from)} &middot; read by ${esc(item.model)}</span></div>
     <div class="rv-grid">
       <label>Date<input data-k="date" value="${esc(r.date)}" placeholder="YYYY-MM-DD"></label>
       <label>Type<select data-k="kind">${KINDS.map(k => `<option value="${k}" ${k === r.kind ? 'selected' : ''}>${KIND_LABEL[k]}</option>`).join('')}</select></label>
@@ -420,7 +517,7 @@ Up.reviewCard = function (item, i) {
       <label>Facility<input data-k="facility" value="${esc(r.facility)}"></label>
       <label class="wide">Summary<textarea data-k="summary" rows="2">${esc(r.summary)}</textarea></label></div>
     ${r.patient && !/sarla/i.test(r.patient) ? `<p class="note">Patient name on document is "${esc(r.patient)}" - check this is Sarla's record.</p>` : ''}
-    ${!/^\d{4}-\d{2}-\d{2}$/.test(r.date) ? '<p class="note">No exact date found - set one so it sorts correctly in the timeline.</p>' : ''}
+    ${!/^\d{4}-\d{2}-\d{2}$/.test(r.date) ? '<p class="note"><b>Date needed.</b> The document does not show a full date - enter it (YYYY-MM-DD, or YYYY-MM if only the month is known).</p>' : ''}
     ${r.uncertain.length ? `<p class="note">AI flagged as unclear: ${esc(r.uncertain.join('; '))}</p>` : ''}
     ${r.labs.length ? `<details open><summary>${r.labs.length} lab result(s) - check every number against the document</summary><div class="tw"><table class="edit"><thead><tr><th>Test</th><th>Value</th><th>Unit</th><th>Low</th><th>High</th><th></th></tr></thead><tbody>${labRows}</tbody></table></div></details>` : ''}
     ${r.medicines.length ? `<details><summary>${r.medicines.length} medicine(s)</summary><ul>${r.medicines.map(m => `<li>${esc([m.name, m.dose, m.frequency, m.duration].filter(Boolean).join(' - '))}</li>`).join('')}</ul></details>` : ''}
@@ -439,52 +536,137 @@ Up.collect = function (card, item) {
   return $('[data-k="_keep"]', card).checked;
 };
 
-/* ===== upload panel part 2: run extraction, save & merge ===== */
+/* ===== upload panel part 2: analyse ALL files together, review, save & update every section ===== */
+Up.assets = async function (it) {          // images shown/printed for a file: the photo itself, or each rendered PDF page
+  if (it.isPdf) { it.pages = it.pages || await Up.pdfPages(it.blob); return it.pages; }
+  return [it.blob];
+};
+
 Up.run = async function () {
-  const files = $('#up-file').files, key = $('#up-key').value.trim();
-  if (!files.length) return toast('Choose a PDF or image first.');
+  const files = Array.from($('#up-file').files), key = $('#up-key').value.trim();
+  if (!files.length) return toast('Choose one or more PDFs / images first.');
   if (!key) return toast('Paste your free Gemini API key first.');
   if ($('#up-remember').checked) await Store.setSecret('gkey', key); else Store.clearSecret('gkey');
   $('#up-go').disabled = true; $('#up-log').textContent = ''; $('#up-review').innerHTML = ''; Up.queue = [];
-  for (const f of files) {
-    try {
-      Up.log('> ' + f.name);
-      const res = await AI.extract(f, key, $('#up-model').value, Up.log);
-      const d = res.data, recs = (d && d.records ? d.records : (Array.isArray(d) ? d : [d])).filter(Boolean);
-      if (!recs.length) throw new Error('No records found in this document');
-      const fileId = 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
-      let pages = [];
-      if (res.isPdf) { Up.log('Rendering PDF pages ...'); pages = await Up.pdfPages(f); }
-      recs.forEach((raw, n) => {
-        const rec = normaliseRecord(raw, { model: res.model, fileName: f.name, fileId, isPdf: res.isPdf });
-        Up.queue.push({ name: f.name + (recs.length > 1 ? ' (record ' + (n + 1) + ')' : ''), model: res.model, rec, blob: res.blob, pages, fileId, first: n === 0 });
-      });
-      Up.log('Found ' + recs.length + ' record(s).');
-    } catch (e) { Up.log('! ' + f.name + ': ' + e.message); }
-  }
+  try {
+    Up.log('Preparing ' + files.length + ' file(s) ...');
+    const items = await AI.prepare(files);
+    const res = await AI.extractMany(items, key, $('#up-model').value, Up.log);
+    if (!res.records.length) throw new Error('No records found in these documents');
+    Up.items = items; Up.batch = 'f' + Date.now().toString(36);
+    for (let n = 0; n < res.records.length; n++) {
+      const { raw, files: idx } = res.records[n];
+      const rec = normaliseRecord(raw, { model: res.model, fileName: idx.map(i => items[i].name).join(', ') });
+      Up.queue.push({ name: rec.title || ('Record ' + (n + 1)), from: idx.map(i => items[i].name).join(', '), model: res.model, rec, idx });
+    }
+    Up.log('Found ' + Up.queue.length + ' record(s) in ' + files.length + ' file(s).');
+  } catch (e) { Up.log('! ' + e.message); }
   $('#up-go').disabled = false;
   $('#up-review').innerHTML = Up.queue.length
-    ? '<h3>Review before saving</h3><p class="small">AI can misread handwriting and numbers. Correct anything wrong, untick records you do not want, then save.</p>' + Up.queue.map(Up.reviewCard).join('') + '<button type="button" id="up-save" class="primary">Save checked records &amp; update the report</button>' : '';
+    ? '<h3>Review before saving</h3><p class="small">Dates are read from the documents. <b>A date is required</b> so each record sits correctly in the timeline - fill in any that are missing. AI can misread numbers: check them, untick records you do not want, then save.</p>' + Up.queue.map(Up.reviewCard).join('') + '<button type="button" id="up-save" class="primary">Save checked records &amp; update the whole report</button>' : '';
   $$('#up-review [data-rm]').forEach(b => b.onclick = () => { const tr = b.closest('tr'), it = Up.queue[+b.closest('.rv-card').dataset.i]; it.rec.labs[+tr.dataset.j]._rm = true; tr.remove(); });
   const sv = $('#up-save'); if (sv) sv.onclick = Up.save;
 };
 
 Up.save = async function () {
-  let n = 0;
-  for (const card of $$('#up-review .rv-card')) {
+  const cards = $$('#up-review .rv-card'), keep = [];
+  let missing = null;
+  for (const card of cards) {
     const item = Up.queue[+card.dataset.i];
     if (!Up.collect(card, item)) continue;
-    const r = item.rec;
-    if (item.pages.length) {
-      r.pageIds = item.pages.map((_, p) => item.fileId + ':p' + (p + 1));
-      if (item.first) for (let p = 0; p < item.pages.length; p++) await Store.putFile(r.pageIds[p], item.pages[p], { mime: 'image/jpeg' });
-    } else if (item.first) await Store.putFile(item.fileId, item.blob, { mime: 'image/jpeg' });
-    await Store.putRec(r); n++;
+    const di = $('[data-k="date"]', card); di.classList.remove('bad');
+    if (!/^\d{4}-\d{2}(-\d{2})?$/.test(item.rec.date) || isNaN(dparse(item.rec.date))) { di.classList.add('bad'); if (!missing) missing = di; }
+    keep.push(item);
+  }
+  if (!keep.length) return toast('Nothing ticked to save.');
+  if (missing) { missing.scrollIntoView({ block: 'center' }); missing.focus(); return toast('A date (YYYY-MM-DD or YYYY-MM) is needed for every record so it can be placed in the timeline.', 7000); }
+  $('#up-save').disabled = true; let n = 0; const saved = new Set();
+  for (const item of keep) {
+    const r = item.rec; r.pageIds = [];
+    for (const i of item.idx) {
+      const it = Up.items[i], assets = await Up.assets(it);
+      for (let p = 0; p < assets.length; p++) {
+        const id = Up.batch + '-' + i + ':p' + (p + 1); r.pageIds.push(id);
+        if (!saved.has(id)) { await Store.putFile(id, assets[p], { mime: 'image/jpeg' }); saved.add(id); }
+      }
+    }
+    r.fileId = r.pageIds[0]; await Store.putRec(r); n++;
   }
   APP.recs = await Store.allRecs(); await renderAll();
-  $('#up-review').innerHTML = ''; $('#up-log').textContent = ''; toast(n + ' record(s) saved and merged into the report.'); location.hash = '#timeline';
+  $('#up-review').innerHTML = ''; $('#up-log').textContent = ''; $('#up-file').value = '';
+  toast(n + ' record(s) saved - timeline, charts, tables and summary updated.', 5000);
+  if (window.Sync) Sync.push(Up.log).catch(() => { });
+  location.hash = '#timeline';
 };
 Up.init = function () { $('#up-go').onclick = Up.run; };
+
+/* ===== GitHub sync: encrypted records/files are committed to data/ in the vault repo; pulled on login ===== */
+const Sync = (() => {
+  const CFG = () => window.SYNC_CFG || {};
+  const API = 'https://api.github.com';
+  const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+  const safe = id => String(id).replace(/[^A-Za-z0-9_-]/g, '_');
+  const hdr = (t, raw) => { const h = { Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }; if (t) h.Authorization = 'Bearer ' + t; return h; };
+  const token = () => Store.getSecret('ghtoken');
+  const url = p => `${API}/repos/${CFG().repo}/contents/${p}`;
+
+  async function put(path, bytes, tok, msg) {
+    let sha; const ex = await fetch(url(path) + '?ref=' + CFG().branch, { headers: hdr(tok) }); if (ex.ok) sha = (await ex.json()).sha;
+    const r = await fetch(url(path), { method: 'PUT', headers: { ...hdr(tok), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: msg, content: b64(bytes), branch: CFG().branch, sha }) });
+    if (!r.ok) throw new Error('GitHub ' + r.status + ': ' + ((await r.json().catch(() => ({}))).message || 'failed'));
+  }
+  async function del(path, tok) {
+    const ex = await fetch(url(path) + '?ref=' + CFG().branch, { headers: hdr(tok) }); if (!ex.ok) return;
+    await fetch(url(path), { method: 'DELETE', headers: { ...hdr(tok), 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'Remove record data', sha: (await ex.json()).sha, branch: CFG().branch }) });
+  }
+  async function list(tok) {
+    const r = await fetch(url('data') + '?ref=' + CFG().branch, { headers: hdr(tok), cache: 'no-store' });
+    if (r.status === 404) return []; if (!r.ok) throw new Error('GitHub list ' + r.status); return r.json();
+  }
+  async function getBytes(path, tok) { const r = await fetch(url(path) + '?ref=' + CFG().branch, { headers: hdr(tok, true), cache: 'no-store' }); if (!r.ok) throw new Error('GitHub get ' + r.status); return new Uint8Array(await r.arrayBuffer()); }
+
+  return {
+    async enabled() { return !!(CFG().repo && await token()); },
+    /** Upload every not-yet-synced record plus its images. */
+    async push(log) {
+      const tok = await token(); if (!tok || !CFG().repo) { if (log) log('GitHub sync is off (add a token in "Sync to GitHub").'); return 0; }
+      let n = 0;
+      for (const r of APP.recs.filter(x => !x.synced)) {
+        if (log) log('Syncing "' + r.title + '" to GitHub ...');
+        const ids = (r.pageIds && r.pageIds.length ? r.pageIds : [r.fileId]).filter(Boolean);
+        for (const id of ids) { const b = await Store.getFile(id); if (b) await put('data/file-' + safe(id) + '.bin', await VAULT.encrypt(new Uint8Array(await b.arrayBuffer())), tok, 'Add scan image (encrypted)'); }
+        const copy = { ...r, synced: true };
+        await put('data/rec-' + safe(r.id) + '.bin', await VAULT.encrypt(new TextEncoder().encode(JSON.stringify(copy))), tok, 'Add record "' + r.date + '" (encrypted)');
+        r.synced = true; await Store.putRec(r); n++;
+      }
+      if (log && n) log('GitHub updated: ' + n + ' record(s) committed. The static site rebuilds in ~1 minute.');
+      return n;
+    },
+    async remove(r) {
+      const tok = await token(); if (!tok || !CFG().repo) return;
+      const ids = (r.pageIds && r.pageIds.length ? r.pageIds : [r.fileId]).filter(Boolean);
+      for (const id of ids) await del('data/file-' + safe(id) + '.bin', tok); await del('data/rec-' + safe(r.id) + '.bin', tok);
+    },
+    /** Download records that exist in the repo but not in this browser. Returns how many were added. */
+    async pull() {
+      if (!CFG().repo) return 0;
+      const tok = await token(); let items; try { items = await list(tok); } catch (e) { console.warn(e.message); return 0; }
+      const have = new Set(APP.recs.map(r => safe(r.id))); let n = 0;
+      for (const it of items.filter(i => /^rec-.*\.bin$/.test(i.name))) {
+        const id = it.name.slice(4, -4); if (have.has(id)) continue;
+        try {
+          const rec = JSON.parse(new TextDecoder().decode(await VAULT.decryptBytes(await getBytes(it.path, tok))));
+          for (const fid of (rec.pageIds && rec.pageIds.length ? rec.pageIds : [rec.fileId]).filter(Boolean)) {
+            if (await Store.getFile(fid)) continue;
+            try { await Store.putFile(fid, new Blob([await VAULT.decryptBytes(await getBytes('data/file-' + safe(fid) + '.bin', tok))], { type: 'image/jpeg' }), { mime: 'image/jpeg' }); } catch (e) { console.warn('image', fid, e.message); }
+          }
+          rec.synced = true; await Store.putRec(rec); n++;
+        } catch (e) { console.warn('record', it.name, e.message); }
+      }
+      return n;
+    },
+  };
+})();
 
 /* ===== boot: login gate -> decrypt page -> mount app ===== */
 async function mountApp(first) {
@@ -503,10 +685,13 @@ async function mountApp(first) {
   APP.seed = JSON.parse($('#seed', main).textContent);
   APP.recs = await Store.allRecs();
   await renderAll();
+  Sync.pull().then(async n => { if (n) { APP.recs = await Store.allRecs(); await renderAll(); toast(n + ' record(s) loaded from GitHub.'); } }).catch(() => { });
   document.body.classList.remove('gate');
   $('#login').hidden = true; main.hidden = false; $('#logout').hidden = false;
-  Up.init(); wireUI();
+  Up.init(); wireUI(); const gr = $('#gh-repo'); if (gr) gr.textContent = (window.SYNC_CFG || {}).repo || '';
   const k = await Store.getSecret('gkey'); if (k) { $('#up-key').value = k; $('#up-remember').checked = true; }
+  const gt = await Store.getSecret('ghtoken'); if (gt) $('#gh-token').value = gt;
+  $('#gh-save').onclick = async () => { const v = $('#gh-token').value.trim(); if (v) { await Store.setSecret('ghtoken', v); toast('GitHub token saved (encrypted). Syncing ...'); const n = await Sync.push(Up.log).catch(e => { Up.log('! ' + e.message); return 0; }); const m = await Sync.pull(); if (m) { APP.recs = await Store.allRecs(); await renderAll(); } toast('Sync done: ' + n + ' pushed, ' + m + ' pulled.'); } else { Store.clearSecret('ghtoken'); toast('GitHub token removed.'); } };
 }
 
 function wireUI() {
@@ -514,7 +699,7 @@ function wireUI() {
     const d = e.target.closest('[data-del]'); if (!d) return;
     if (!confirm('Remove this uploaded record from this browser?')) return;
     const r = APP.recs.find(x => x.id === d.dataset.del);
-    if (r) { for (const id of (r.pageIds && r.pageIds.length ? r.pageIds : [r.fileId])) await Store.delFile(id); await Store.delRec(r.id); }
+    if (r) { for (const id of (r.pageIds && r.pageIds.length ? r.pageIds : [r.fileId])) await Store.delFile(id); await Store.delRec(r.id); Sync.remove(r).catch(() => { }); }
     APP.recs = await Store.allRecs(); await renderAll();
   });
   $('#logout').onclick = () => { VAULT.logout(); location.reload(); };
